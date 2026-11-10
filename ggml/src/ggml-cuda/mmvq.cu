@@ -708,6 +708,12 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
+        // Same one-wave-per-block layout as RDNA4 for ncols_dst > 1. Measured on an RX 7900 XT with the weights
+        // streamed from VRAM, 8 types: at 4 columns 9-20% less time, 19-39% at 8 columns; at 2 columns 9-15% less
+        // for the IQ2/IQ3 types and Q3_K, 2-5% more for IQ4_XS, Q5_K and Q6_K. 2 rows gains less at 4 and 8 columns.
+        return ncols_dst == 1 ? 1 : 4;
+    }
     return 1;
 }
 
