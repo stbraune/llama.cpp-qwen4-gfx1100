@@ -3288,7 +3288,7 @@ struct ggml_cuda_op_prof {
     int n_evals = 0;
     std::vector<cudaEvent_t> ev;
     std::vector<entry> pending;
-    std::map<std::string, std::pair<double, int64_t>> by_op, by_name;
+    std::map<std::string, std::pair<double, int64_t>> by_op, by_name, by_pair;
     double total_ms = 0.0;
     ggml_cuda_op_prof() {
         const char * e = getenv("GGML_CUDA_OP_PROF");
@@ -3329,14 +3329,16 @@ struct ggml_cuda_op_prof {
             }
             auto & a = by_op[e.op];     a.first += ms; a.second++;
             auto & b = by_name[e.name]; b.first += ms; b.second++;
+            auto & c = by_pair[e.op + "/" + e.name]; c.first += ms; c.second++;
             total_ms += ms;
         }
         pending.clear();
         if (++n_evals % every == 0) {
             print(by_op, "op");
             print(by_name, "name");
+            print(by_pair, "pair");
             GGML_LOG_INFO("op-prof: %d graph evals, kernel time %.1f ms\n", n_evals, total_ms);
-            by_op.clear(); by_name.clear(); total_ms = 0.0;
+            by_op.clear(); by_name.clear(); by_pair.clear(); total_ms = 0.0;
         }
     }
     void print(const std::map<std::string, std::pair<double, int64_t>> & m, const char * what) const {
@@ -3345,9 +3347,9 @@ struct ggml_cuda_op_prof {
             v.push_back({kv.second.first, kv.first});
         }
         std::sort(v.rbegin(), v.rend());
-        for (size_t i = 0; i < v.size() && i < 25; i++) {
-            GGML_LOG_INFO("op-prof %-4s %-40s %9.2f ms %5.1f %%\n", what, v[i].second.c_str(), v[i].first,
-                    total_ms > 0 ? 100.0*v[i].first/total_ms : 0.0);
+        for (size_t i = 0; i < v.size() && i < 60; i++) {
+            GGML_LOG_INFO("op-prof %-4s %-56s %9.2f ms %5.1f %% n=%lld\n", what, v[i].second.c_str(), v[i].first,
+                    total_ms > 0 ? 100.0*v[i].first/total_ms : 0.0, (long long) m.at(v[i].second).second);
         }
     }
 };
