@@ -144,7 +144,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_GCN(cc)) {
+    if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_RDNA(cc)) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;
@@ -832,6 +832,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
+
+#ifdef GGML_USE_HIP
+    // RDNA has no sparse MMA variant: for top-k masks (QSA/DSA) the sparse tile kernel reads only the
+    // selected cells, which beats the dense WMMA kernel once the context is much larger than the selection.
+    if (GGML_CUDA_CC_IS_RDNA(cc) && tile_kernel == BEST_FATTN_KERNEL_TILE &&
+            ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, int(Q->ne[0]), int(V->ne[0]))) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+#endif // GGML_USE_HIP
 
     // On CDNA, the sparse MMA kernel is used for DKQ=576 regardless of the head size heuristics.
     if (amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
