@@ -703,11 +703,60 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+// rows of ne00 elements: block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static __global__ void dequantize_rows_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t ne00,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t i01 = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    if (i01 < 0) {
+        return;
+    }
+    const int64_t i00 = 2 * (int64_t(blockDim.x)*blockIdx.y + threadIdx.x);
+    if (i00 >= ne00) {
+        return;
+    }
+    const int64_t ib       = i01*(ne00/qk) + i00/qk;
+    const int64_t iqs      = (i00%qk)/qr;
+    const int64_t iybs     = i00 - i00%qk;
+    const int64_t y_offset = qr == 1 ? 1 : qk/2;
+
+    float2 v;
+    dequantize_kernel(vx, ib, iqs, v);
+
+    const int64_t iy0 = i01*ne00 + iybs + iqs;
+    y[iy0 + 0]        = __float2half(v.x);
+    y[iy0 + y_offset] = __float2half(v.y);
+}
+
+// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static void dequantize_rows_f16_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    constexpr int nthreads = 256;
+    const int64_t nparts = (ne00 + 2*nthreads - 1) / (2*nthreads);
+    if (n_rows + 1 >= ne01 || ne00 % qk != 0 || nparts > 65535) {
+        // listing more rows than there are: convert everything
+        const uint3 ne02 = init_fastdiv_values(1);
+        const dim3 num_blocks((ne00 + 2*nthreads - 1) / (2*nthreads), std::min<int64_t>(ne01, 65535), 1);
+        dequantize_block<qk, qr, dequantize_kernel, half><<<num_blocks, nthreads, 0, stream>>>(vx, y, ne00, ne01, 1, ne02,
+            ne00/qk, ne00/qk*ne01, ne00/qk*ne01);
+        return;
+    }
+    const dim3 num_blocks(n_rows + 1, nparts, 1);
+    dequantize_rows_f16<qk, qr, dequantize_kernel><<<num_blocks, nthreads, 0, stream>>>(vx, y, ne00, rows, n_rows);
+}
+
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
     }
-    return nullptr;
+    switch (type) {
+        case GGML_TYPE_Q4_0: return dequantize_rows_f16_cuda<QK4_0, QR4_0, dequantize_q4_0>;
+        case GGML_TYPE_Q4_1: return dequantize_rows_f16_cuda<QK4_1, QR4_1, dequantize_q4_1>;
+        case GGML_TYPE_Q5_0: return dequantize_rows_f16_cuda<QK5_0, QR5_0, dequantize_q5_0>;
+        case GGML_TYPE_Q5_1: return dequantize_rows_f16_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+        default:             return nullptr;
+    }
 }
 
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {

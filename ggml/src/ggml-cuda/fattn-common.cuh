@@ -1366,83 +1366,90 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
-        const size_t bs = ggml_blck_size(K->type);
-        const size_t ts = ggml_type_size(K->type);
+    // converts quantized K/V to f16 for the kernels that read f16: everything, or only the rows the kernel reads
+    // (the kv_rows list, or the sparse index lists built below), negative entries skipped
+    auto convert_kv = [&](const int32_t * conv_rows, int64_t conv_n_rows) {
+        if (need_f16_K && K->type != GGML_TYPE_F16) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
 
-        GGML_ASSERT(f16_extra.K != 0);
-        half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
-            // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
-            const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-                ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_rows) {
-                to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
-                    (const int32_t *) kv_rows->data, ggml_nelements(kv_rows), main_stream);
-            } else {
-                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
-                to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
-            }
-
-            nb11 = nb11*bs*sizeof(half)/ts;
-            nb12 = nb12*bs*sizeof(half)/ts;
-            nb13 = nb13*bs*sizeof(half)/ts;
-        } else {
-            GGML_ASSERT(K->nb[0] == ts);
-            to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
-            const int64_t s01 = nb11 / ts;
-            const int64_t s02 = nb12 / ts;
-            const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
-
-            nb11 = K->ne[0] * sizeof(half);
-            nb12 = K->ne[1] * nb11;
-            nb13 = K->ne[2] * nb12;
-        }
-        K_data = (char *) K_f16;
-    }
-
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
-            V_data = K_data;
-            nb21   = nb11;
-            nb22   = nb12;
-            nb23   = nb13;
-        } else {
-            const size_t bs = ggml_blck_size(V->type);
-            const size_t ts = ggml_type_size(V->type);
-
-            GGML_ASSERT(f16_extra.V != 0);
-            half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
-                    ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+            GGML_ASSERT(f16_extra.K != 0);
+            half * K_f16 = (half *) f16_extra.K;
+            if (ggml_is_contiguously_allocated(K)) {
+                // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
+                const to_fp16_rows_cuda_t to_fp16_rows = conv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+                    ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
                 if (to_fp16_rows) {
-                    to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],
-                        (const int32_t *) kv_rows->data, ggml_nelements(kv_rows), main_stream);
+                    to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
+                        conv_rows, conv_n_rows, main_stream);
                 } else {
-                    to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
-                    to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+                    to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+                    to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+                }
+
+                nb11 = nb11*bs*sizeof(half)/ts;
+                nb12 = nb12*bs*sizeof(half)/ts;
+                nb13 = nb13*bs*sizeof(half)/ts;
+            } else {
+                GGML_ASSERT(K->nb[0] == ts);
+                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+                const int64_t s01 = nb11 / ts;
+                const int64_t s02 = nb12 / ts;
+                const int64_t s03 = nb13 / ts;
+                to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
+
+                nb11 = K->ne[0] * sizeof(half);
+                nb12 = K->ne[1] * nb11;
+                nb13 = K->ne[2] * nb12;
+            }
+            K_data = (char *) K_f16;
+        }
+
+        if (need_f16_V && V->type != GGML_TYPE_F16) {
+            if (V_is_K_view) {
+                V_data = K_data;
+                nb21   = nb11;
+                nb22   = nb12;
+                nb23   = nb13;
+            } else {
+                const size_t bs = ggml_blck_size(V->type);
+                const size_t ts = ggml_type_size(V->type);
+
+                GGML_ASSERT(f16_extra.V != 0);
+                half * V_f16 = (half *) f16_extra.V;
+                if (ggml_is_contiguously_allocated(V)) {
+                    const to_fp16_rows_cuda_t to_fp16_rows = conv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                        ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                    if (to_fp16_rows) {
+                        to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],
+                            conv_rows, conv_n_rows, main_stream);
+                    } else {
+                        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                        to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+                    }
+                    V_data = (char *) V_f16;
+
+                    nb21 = nb21*bs*sizeof(half)/ts;
+                    nb22 = nb22*bs*sizeof(half)/ts;
+                    nb23 = nb23*bs*sizeof(half)/ts;
+                } else {
+                    GGML_ASSERT(V->nb[0] == ts);
+                    to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+                    const int64_t s01 = nb21 / ts;
+                    const int64_t s02 = nb22 / ts;
+                    const int64_t s03 = nb23 / ts;
+                    to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+
+                    nb21 = V->ne[0] * sizeof(half);
+                    nb22 = V->ne[1] * nb21;
+                    nb23 = V->ne[2] * nb22;
                 }
                 V_data = (char *) V_f16;
-
-                nb21 = nb21*bs*sizeof(half)/ts;
-                nb22 = nb22*bs*sizeof(half)/ts;
-                nb23 = nb23*bs*sizeof(half)/ts;
-            } else {
-                GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
-                const int64_t s01 = nb21 / ts;
-                const int64_t s02 = nb22 / ts;
-                const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
-
-                nb21 = V->ne[0] * sizeof(half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
             }
-            V_data = (char *) V_f16;
         }
+    };
+    if (!use_sparse) {
+        convert_kv(kv_rows ? (const int32_t *) kv_rows->data : nullptr, kv_rows ? ggml_nelements(kv_rows) : 0);
     }
 
     GGML_ASSERT(nb11 % sizeof(T_K_stride) == 0);
@@ -1470,6 +1477,8 @@ void launch_fattn(
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        // the kernel reads only the listed K/V rows: convert just those
+        convert_kv(KV_max.ptr, int64_t(n_kv_max)*n_lists);
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
