@@ -256,7 +256,9 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) top_k_radix_row(
     constexpr int NBINS     = 1 << RADIX_BITS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = BLOCK_SIZE / warp_size;
+    constexpr int NHIST     = 8; // private histogram copies, fewer lanes collide on the same bin
     __shared__ int histogram[NBINS];
+    __shared__ int histograms[NHIST][NBINS];
     __shared__ int warp_ties[nwarps];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_prefix_mask;
@@ -277,30 +279,66 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) top_k_radix_row(
     }
 
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-        for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
-            histogram[i] = 0;
+        for (int i = tid; i < NHIST*NBINS; i += BLOCK_SIZE) {
+            (&histograms[0][0])[i] = 0;
         }
         __syncthreads();
 
         const uint32_t prefix      = s_prefix;
         const uint32_t prefix_mask = s_prefix_mask;
+        int * my_hist = histograms[warp % NHIST];
         for (int col = tid; col < ncols; col += BLOCK_SIZE) {
             const uint32_t key = top_k_float_to_ordered(row_src[col]);
             if ((key & prefix_mask) == prefix) {
-                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+                atomicAdd(&my_hist[(key >> shift) & (NBINS - 1)], 1);
             }
         }
         __syncthreads();
-
-        if (tid == 0) {
-            int rank = s_rank;
-            int bin = NBINS - 1;
-            while (bin > 0 && histogram[bin] < rank) {
-                rank -= histogram[bin--];
+        for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
+            int sum = 0;
+#pragma unroll
+            for (int h = 0; h < NHIST; ++h) {
+                sum += histograms[h][i];
             }
-            s_rank = rank;
-            s_prefix = prefix | ((uint32_t) bin << shift);
-            s_prefix_mask = prefix_mask | ((uint32_t) (NBINS - 1) << shift);
+            histogram[i] = sum;
+        }
+        __syncthreads();
+
+        // the first warp finds the bin of the rank-th key: each lane sums a run of bins from the top,
+        // a scan over the lanes picks the lane, which then walks its run like the serial loop
+        if (warp == 0) {
+            constexpr int bins_per_lane = NBINS / warp_size;
+            static_assert(NBINS % warp_size == 0, "bins must split evenly over the lanes");
+            const int top = NBINS - 1 - lane*bins_per_lane;
+            int sum = 0;
+#pragma unroll
+            for (int j = 0; j < bins_per_lane; ++j) {
+                sum += histogram[top - j];
+            }
+            int incl = sum;
+#pragma unroll
+            for (int d = 1; d < warp_size; d *= 2) {
+                const int v = ggml_cuda_shfl_up(incl, d);
+                if (lane >= d) {
+                    incl += v;
+                }
+            }
+            const int rank  = s_rank;
+            const int excl  = incl - sum;
+            const ggml_cuda_thread_mask_t hit = ggml_cuda_ballot(excl < rank && rank <= incl);
+            // no hit only if the bins hold fewer than rank keys; the serial loop then ends at bin 0 (last lane)
+            const int owner = hit ? (sizeof(hit) == 8 ? __ffsll((unsigned long long) hit) : __ffs((unsigned int) hit)) - 1
+                                  : warp_size - 1;
+            if (lane == owner) {
+                int r   = rank - excl;
+                int bin = top;
+                while (bin > 0 && bin > top - bins_per_lane + 1 && histogram[bin] < r) {
+                    r -= histogram[bin--];
+                }
+                s_rank = r;
+                s_prefix = prefix | ((uint32_t) bin << shift);
+                s_prefix_mask = prefix_mask | ((uint32_t) (NBINS - 1) << shift);
+            }
         }
         __syncthreads();
     }
