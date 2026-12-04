@@ -673,7 +673,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // opt-in, LLAMA_MTP_HEAD_VOCAB=N: the draft head scores only the first N token ids and leaves the rest at -inf,
+    // so it reads N of the n_vocab rows; verification keeps the full vocabulary, so only the acceptance can change.
+    // English and code stay almost entirely below 64k ids.
+    static const int64_t n_head_vocab = [] {
+        const char * s = getenv("LLAMA_MTP_HEAD_VOCAB");
+        return s ? (int64_t) atoll(s) : (int64_t) 0;
+    }();
+    if (n_head_vocab > 0 && n_head_vocab < model.output->ne[1] && loras->empty()) {
+        ggml_tensor * head_part = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_head_vocab, model.output->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, head_part, cur);
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1] - n_head_vocab, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
