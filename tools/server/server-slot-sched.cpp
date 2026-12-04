@@ -111,7 +111,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && &*it != keep) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
@@ -122,11 +122,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+        while (size() + state_size_new > limit_size) {
+            if (!evict_oldest()) {
+                SRV_WRN("%s", " - not saving the slot: it only fits by evicting the entry the next request loads\n");
+                return nullptr;
+            }
         }
     }
 
@@ -274,12 +274,21 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
+bool server_prompt_cache::evict_oldest() {
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (&*it == keep) {
+            continue;
+        }
+        SRV_WRN(" - removing oldest prompt cache entry (%d tokens, %.3f MiB)\n", it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0));
+        states.erase(it);
+        return true;
+    }
+    return false;
+}
+
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+        while (size() > limit_size && evict_oldest()) {
         }
     }
 
@@ -290,11 +299,7 @@ void server_prompt_cache::update() {
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+        while (n_tokens() > limit_tokens_cur && evict_oldest()) {
         }
     }
 

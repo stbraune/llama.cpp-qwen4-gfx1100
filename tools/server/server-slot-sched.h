@@ -91,6 +91,13 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // the entry the next load will restore (set around a slot switch): alloc() and update() never evict it,
+    // and a slot state that only fits by evicting it is not saved
+    const server_prompt_cache_state * keep = nullptr;
+
+    // remove the oldest entry other than `keep`, false if there is none
+    bool evict_oldest();
+
     size_t size() const;
 
     size_t n_tokens() const;
