@@ -712,7 +712,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         // Same one-wave-per-block layout as RDNA4 for ncols_dst > 1. Measured on an RX 7900 XT with the weights
         // streamed from VRAM, 8 types: at 4 columns 9-20% less time, 19-39% at 8 columns; at 2 columns 9-15% less
         // for the IQ2/IQ3 types and Q3_K, 2-5% more for IQ4_XS, Q5_K and Q6_K. 2 rows gains less at 4 and 8 columns.
-        return ncols_dst == 1 ? 1 : 4;
+        // small K at one column: one row per warp, as on the generic table
+        return ncols_dst == 1 ? (small_k ? nwarps : 1) : 4;
     }
     return 1;
 }
@@ -1269,7 +1270,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                GGML_CUDA_CC_IS_RDNA(cc)) {
+                (GGML_CUDA_CC_IS_RDNA(cc) && table_id != MMVQ_PARAMETERS_RDNA3_0)) {
             use = false;
         }
 
