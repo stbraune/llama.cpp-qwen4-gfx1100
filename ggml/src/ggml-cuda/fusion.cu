@@ -18,6 +18,7 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "scale.cuh"
 
 #include <cstring>
 #include <initializer_list>
@@ -1133,6 +1134,40 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // SIGMOID -> MUL -> ADD (qwen4exp shared expert gate: one sigmoid per token scales the expert row)
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID) {
+        // the [1, T] gate breaks ggml_can_fuse's same-shape rule, so check the subgraph here
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+        const ggml_tensor * sig = cgraph->nodes[node_idx];
+        const ggml_tensor * mul = cgraph->nodes[node_idx+1];
+        const ggml_tensor * add = cgraph->nodes[node_idx+2];
+
+        if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || (mul->src[0] != sig && mul->src[1] != sig) ||
+            (add->src[0] != mul && add->src[1] != mul)) {
+            return false;
+        }
+        const ggml_tensor * g = sig->src[0];
+        const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+        const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+        const ggml_tensor * ts[] = { g, x, a, sig, mul, add };
+        for (const ggml_tensor * t : ts) {
+            if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[2] != 1 || t->ne[3] != 1) {
+                return false;
+            }
+        }
+        if (!ggml_are_same_shape(x, mul) || !ggml_are_same_shape(a, add) || !ggml_are_same_shape(mul, add)) {
+            return false;
+        }
+        if (g->ne[1] != x->ne[1] || (g->ne[0] != 1 && g->ne[0] != x->ne[0])) {
+            return false;
+        }
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1);
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1254,6 +1289,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         return true;
+    }
+
+    // SCALE -> SILU (qwen4exp hc low-rank path), stride aware like the plain scale kernel
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU) {
+        const ggml_tensor * scale = cgraph->nodes[node_idx];
+        const ggml_tensor * silu  = cgraph->nodes[node_idx+1];
+
+        return ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == scale &&
+               scale->src[0]->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+               ggml_is_contiguous_rows(scale->src[0]) && ggml_is_contiguous_rows(silu) &&
+               ggml_are_same_shape(scale->src[0], silu) && scale->src[0]->ne[3] == 1 &&
+               [&] { int out_nodes[] = { node_idx + 1 }; return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 2, out_nodes, 1); }();
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL
@@ -2454,6 +2502,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        ggml_cuda_op_scale_silu(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
 

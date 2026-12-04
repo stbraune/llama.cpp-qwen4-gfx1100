@@ -4,7 +4,7 @@
 #define MAX_GRIDDIM_X 0x7FFFFFFF
 
 // src and dst may be views: rows are contiguous, dims 1..3 follow the strides (in elements).
-template <typename T>
+template <typename T, bool silu = false>
 static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
                                  const uint3 ne0, const uint3 ne1, const uint3 ne2,
                                  const uint32_t s01, const uint32_t s02, const uint32_t s03,
@@ -24,10 +24,14 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const 
     const size_t i_src = d0.y + size_t(d1.y)*s01 + size_t(d2.y)*s02 + size_t(d2.x)*s03;
     const size_t i_dst = d0.y + size_t(d1.y)*s1  + size_t(d2.y)*s2  + size_t(d2.x)*s3;
 
-    dst[i_dst] = ggml_cuda_cast<T>(scale * ggml_cuda_cast<float>(x[i_src]) + bias);
+    float v = scale * ggml_cuda_cast<float>(x[i_src]) + bias;
+    if constexpr (silu) {
+        v = v / (1.0f + expf(-v));
+    }
+    dst[i_dst] = ggml_cuda_cast<T>(v);
 }
 
-template <typename T>
+template <typename T, bool silu = false>
 static void scale_f32_cuda(const T * x, T * dst, const float scale, const float bias, const ggml_tensor * src0, const ggml_tensor * t, cudaStream_t stream) {
     const int64_t k  = ggml_nelements(src0);
     const size_t  ts = sizeof(T);
@@ -39,7 +43,7 @@ static void scale_f32_cuda(const T * x, T * dst, const float scale, const float 
 
     const int64_t num_blocks = (k + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, stream);
-    ggml_cuda_kernel_launch(scale_f32<T>, launch_params, x, dst, scale, bias, (uint32_t) k, ne0, ne1, ne2,
+    ggml_cuda_kernel_launch(scale_f32<T, silu>, launch_params, x, dst, scale, bias, (uint32_t) k, ne0, ne1, ne2,
         src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
         t->nb[1]/ts,    t->nb[2]/ts,    t->nb[3]/ts);
 }
@@ -62,4 +66,17 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else {
         scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, src0, dst, stream);
     }
+}
+
+// SCALE -> UNARY(SILU): silu(scale*x + bias) written to the unary node (qwen4exp hc low-rank path)
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * src0 = scale_node->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(silu_node));
+
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+    const float bias  = ggml_get_op_params_f32(scale_node, 1);
+
+    scale_f32_cuda<float, true>((const float *) src0->data, (float *) silu_node->data, scale, bias, src0, silu_node, ctx.stream());
 }

@@ -777,6 +777,38 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused sigmoid + mul + add: dst = a + x * sigmoid(g), g is one value per row or the shape of x */
+
+template <bool row_gate>
+static __global__ void sigmoid_mul_add_f32(const float * g, const float * x, const float * a, float * dst,
+        const int64_t k, const int64_t nc, const int64_t sg, const int64_t sx, const int64_t sa, const int64_t sd) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t r = i / nc;
+    const int64_t c = i - r*nc;
+    const float gv = g[r*sg + (row_gate ? 0 : c)];
+    dst[r*sd + c] = a[r*sa + c] + x[r*sx + c] / (1.0f + expf(-gv));
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig, ggml_tensor * mul, ggml_tensor * add) {
+    const ggml_tensor * g = sig->src[0];
+    const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    const bool row_gate = g->ne[0] == 1 && x->ne[0] != 1;
+    const int64_t nc = x->ne[0];
+    const int64_t k  = ggml_nelements(add);
+
+    const int block = 256;
+    const int64_t grid = (k + block - 1) / block;
+    auto kernel = row_gate ? sigmoid_mul_add_f32<true> : sigmoid_mul_add_f32<false>;
+    kernel<<<grid, block, 0, ctx.stream()>>>((const float *) g->data, (const float *) x->data, (const float *) a->data,
+            (float *) add->data, k, nc,
+            g->nb[1] / sizeof(float), x->nb[1] / sizeof(float), a->nb[1] / sizeof(float), add->nb[1] / sizeof(float));
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
