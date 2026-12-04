@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2280,13 +2282,41 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// GGML_SCHED_PROF=N: wall time per backend of the split inputs (copies, uploads, waits) and of the split computes
+// (synchronous on the CPU, launch time on GPUs), printed every N calls. Development aid, off by default.
+struct ggml_sched_prof {
+    int every = 0;
+    int n = 0;
+    int64_t n_splits = 0;
+    std::map<std::string, std::pair<int64_t, int64_t>> t; // backend -> (inputs us, compute us)
+    int64_t t_total = 0;
+    ggml_sched_prof() {
+        const char * e = getenv("GGML_SCHED_PROF");
+        every = e ? atoi(e) : 0;
+    }
+    void done(int64_t us) {
+        t_total += us;
+        if (++n % every == 0) {
+            GGML_LOG_INFO("sched-prof: %d graphs, %.1f splits/graph, wall %.2f ms/graph\n", every, (double) n_splits/every, t_total/1000.0/every);
+            for (const auto & kv : t) {
+                GGML_LOG_INFO("sched-prof   %-10s inputs %8.2f ms/graph   compute %8.2f ms/graph\n", kv.first.c_str(),
+                        kv.second.first/1000.0/every, kv.second.second/1000.0/every);
+            }
+            t.clear(); t_total = 0; n_splits = 0;
+        }
+    }
+};
+static ggml_sched_prof g_sched_prof;
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    const int64_t prof_t0 = g_sched_prof.every > 0 ? ggml_time_us() : 0;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        const int64_t prof_ts = g_sched_prof.every > 0 ? ggml_time_us() : 0;
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2324,6 +2354,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t prof_tc = g_sched_prof.every > 0 ? ggml_time_us() : 0;
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2363,12 +2394,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (g_sched_prof.every > 0) {
+            const int64_t te = ggml_time_us();
+            auto & a = g_sched_prof.t[ggml_backend_name(split_backend)];
+            a.first += prof_tc - prof_ts; a.second += te - prof_tc; g_sched_prof.n_splits++;
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (g_sched_prof.every > 0) {
+        g_sched_prof.done(ggml_time_us() - prof_t0);
     }
 
     return GGML_STATUS_SUCCESS;

@@ -3280,8 +3280,84 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_CUDA_OP_PROF=N: time every dispatched node with events (needs GGML_CUDA_DISABLE_GRAPHS=1) and print the
+// accumulated kernel time per op and per tensor name every N graph evaluations. Development aid, off by default.
+struct ggml_cuda_op_prof {
+    struct entry { size_t ev; std::string op; std::string name; };
+    int every = 0;
+    int n_evals = 0;
+    std::vector<cudaEvent_t> ev;
+    std::vector<entry> pending;
+    std::map<std::string, std::pair<double, int64_t>> by_op, by_name;
+    double total_ms = 0.0;
+    ggml_cuda_op_prof() {
+        const char * e = getenv("GGML_CUDA_OP_PROF");
+        every = e ? atoi(e) : 0;
+    }
+    static std::string name_key(const ggml_tensor * t) {
+        std::string n = t->name;
+        const size_t dash = n.rfind('-');
+        if (dash != std::string::npos && dash + 1 < n.size() && isdigit((unsigned char) n[dash + 1])) {
+            n = n.substr(0, dash);
+        }
+        return n;
+    }
+    size_t begin(cudaStream_t stream, const ggml_tensor * node) {
+        const size_t k = 2*pending.size();
+        while (ev.size() < k + 2) {
+            cudaEvent_t x;
+            CUDA_CHECK(cudaEventCreate(&x));
+            ev.push_back(x);
+        }
+        CUDA_CHECK(cudaEventRecord(ev[k], stream));
+        pending.push_back({k, ggml_op_desc(node), name_key(node)});
+        return k;
+    }
+    void end(cudaStream_t stream, size_t k) {
+        CUDA_CHECK(cudaEventRecord(ev[k + 1], stream));
+    }
+    void flush(cudaStream_t stream) {
+        if (pending.empty()) {
+            return;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (const auto & e : pending) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, ev[e.ev], ev[e.ev + 1]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            auto & a = by_op[e.op];     a.first += ms; a.second++;
+            auto & b = by_name[e.name]; b.first += ms; b.second++;
+            total_ms += ms;
+        }
+        pending.clear();
+        if (++n_evals % every == 0) {
+            print(by_op, "op");
+            print(by_name, "name");
+            GGML_LOG_INFO("op-prof: %d graph evals, kernel time %.1f ms\n", n_evals, total_ms);
+            by_op.clear(); by_name.clear(); total_ms = 0.0;
+        }
+    }
+    void print(const std::map<std::string, std::pair<double, int64_t>> & m, const char * what) const {
+        std::vector<std::pair<double, std::string>> v;
+        for (const auto & kv : m) {
+            v.push_back({kv.second.first, kv.first});
+        }
+        std::sort(v.rbegin(), v.rend());
+        for (size_t i = 0; i < v.size() && i < 25; i++) {
+            GGML_LOG_INFO("op-prof %-4s %-40s %9.2f ms %5.1f %%\n", what, v[i].second.c_str(), v[i].first,
+                    total_ms > 0 ? 100.0*v[i].first/total_ms : 0.0);
+        }
+    }
+};
+static ggml_cuda_op_prof g_cuda_op_prof;
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    if (g_cuda_op_prof.every > 0) {
+        g_cuda_op_prof.flush(cuda_ctx->stream());
+    }
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -3465,7 +3541,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                const size_t prof_k = g_cuda_op_prof.every > 0 ? g_cuda_op_prof.begin(cuda_ctx->stream(), node) : 0;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (g_cuda_op_prof.every > 0) {
+                    g_cuda_op_prof.end(cuda_ctx->stream(), prof_k);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
