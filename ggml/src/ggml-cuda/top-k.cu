@@ -248,6 +248,104 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// one block per row runs all radix passes, the gather and the ties in a single launch (decode: few rows).
+// Same result as top_k_radix_cuda: the keys above the threshold, then the ties in column order.
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void __launch_bounds__(BLOCK_SIZE) top_k_radix_row(
+        const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
+    constexpr int NBINS     = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
+    __shared__ int histogram[NBINS];
+    __shared__ int warp_ties[nwarps];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int s_rank;
+    __shared__ int s_greater;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+    const float * row_src = src + (size_t) blockIdx.x * ncols;
+    int * row_dst = dst + (size_t) blockIdx.x * k;
+
+    if (tid == 0) {
+        s_prefix = 0;
+        s_prefix_mask = 0;
+        s_rank = k;
+        s_greater = 0;
+    }
+
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
+            histogram[i] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix      = s_prefix;
+        const uint32_t prefix_mask = s_prefix_mask;
+        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rank = s_rank;
+            int bin = NBINS - 1;
+            while (bin > 0 && histogram[bin] < rank) {
+                rank -= histogram[bin--];
+            }
+            s_rank = rank;
+            s_prefix = prefix | ((uint32_t) bin << shift);
+            s_prefix_mask = prefix_mask | ((uint32_t) (NBINS - 1) << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int      rank      = s_rank;
+
+    // each warp reads a contiguous range, so the ties can be ranked in column order
+    const int warp_cols  = (ncols + nwarps - 1) / nwarps;
+    const int warp_begin = warp * warp_cols;
+    const int warp_end   = min(warp_begin + warp_cols, ncols);
+
+    int nties = 0;
+    for (int col = warp_begin + lane; col < warp_end; col += warp_size) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if (key > threshold) {
+            row_dst[atomicAdd(&s_greater, 1)] = col;
+        } else if (key == threshold) {
+            nties++;
+        }
+    }
+    nties = warp_reduce_sum<warp_size>(nties);
+    if (lane == 0) {
+        warp_ties[warp] = nties;
+    }
+    __syncthreads();
+
+    int pos = 0;
+    for (int w = 0; w < warp; ++w) {
+        pos += warp_ties[w];
+    }
+    const int pos_end = min(pos + nties, rank);
+    for (int tile = warp_begin; tile < warp_end && pos < pos_end; tile += warp_size) {
+        const int  col    = tile + lane;
+        const bool is_tie = col < warp_end && top_k_float_to_ordered(row_src[col]) == threshold;
+
+        const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
+        const int tie_pos = pos + ggml_cuda_popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+        if (is_tie && tie_pos < pos_end) {
+            row_dst[k - rank + tie_pos] = col;
+        }
+        pos += ggml_cuda_popc(ties);
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -352,6 +450,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    // few rows (decode, the lightning indexer): one block per row instead of 10 launches of the multi-block radix
+    if (nrows <= ggml_cuda_info().devices[device].nsm && ncols <= INT_MAX) {
+        top_k_radix_row<1024, 8><<<nrows, 1024, 0, stream>>>(src0_d, dst_d, ncols, k);
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
