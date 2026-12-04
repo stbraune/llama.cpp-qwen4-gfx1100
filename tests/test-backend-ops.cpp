@@ -16682,6 +16682,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
     }
+    // small K at one column (mmvq small_k)
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
+        for (int k : {256, 512, 1024, 1536}) {
+            for (int m : {2048, 8192}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    // Qwen4-35B-A3B hyper-connections: hc_up [256 -> 8192] and hc_down_inject [8192 -> 260]
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (int n : {1, 3}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        }
+    }
     // Qwen4-35B-A3B decode: kpool 4 gives n_pool = n_kv/4 and k = 2048/4
     for (auto cols : {8384, 37500, 65536}) {
         for (auto nrows : {1, 3}) {
