@@ -1291,6 +1291,37 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
+    // ADD -> SOFTPLUS -> MUL with one broadcast row each (qwen4exp / qwen3next GDN gate: softplus(alpha + dt) * a)
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_MUL
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS) {
+        const ggml_tensor * add = cgraph->nodes[node_idx];
+        const ggml_tensor * sp  = cgraph->nodes[node_idx+1];
+        const ggml_tensor * mul = cgraph->nodes[node_idx+2];
+        if (ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || sp->src[0] != add || (mul->src[0] != sp && mul->src[1] != sp)) {
+            return false;
+        }
+        const bool x_first = ggml_are_same_shape(add->src[0], add);
+        const ggml_tensor * x = x_first ? add->src[0] : add->src[1];
+        const ggml_tensor * b = x_first ? add->src[1] : add->src[0];
+        const ggml_tensor * a = mul->src[0] == sp ? mul->src[1] : mul->src[0];
+        const ggml_tensor * ts[] = { x, b, a, add, sp, mul };
+        for (const ggml_tensor * t : ts) {
+            if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+                return false;
+            }
+        }
+        // x and the output are rows of ne0 with a row stride; b and a are one contiguous row
+        const auto rows_only = [](const ggml_tensor * t) {
+            return t->ne[2]*t->ne[3] == 1 || (t->nb[2] == t->nb[1]*t->ne[1] && t->nb[3] == t->nb[2]*t->ne[2]);
+        };
+        if (!ggml_are_same_shape(x, mul) || !rows_only(x) || !rows_only(mul) ||
+            ggml_nelements(b) != x->ne[0] || ggml_nelements(a) != x->ne[0] || !ggml_is_contiguous(b) || !ggml_is_contiguous(a)) {
+            return false;
+        }
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1);
+    }
+
     // SCALE -> SILU (qwen4exp hc low-rank path), stride aware like the plain scale kernel
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY
      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU) {
@@ -2503,6 +2534,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {

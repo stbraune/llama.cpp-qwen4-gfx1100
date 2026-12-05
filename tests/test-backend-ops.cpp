@@ -3970,6 +3970,39 @@ struct test_scale_silu : public test_case {
     }
 };
 
+// GGML_OP_ADD + GGML_UNARY_OP_SOFTPLUS + GGML_OP_MUL (GDN gate: softplus(alpha + dt) * a, alpha is a row view)
+struct test_add_softplus_mul : public test_case {
+    const int64_t nh;
+    const int64_t nt;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_SOFTPLUS_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(nh, nt);
+    }
+
+    test_add_softplus_mul(int64_t nh = 32, int64_t nt = 3) : nh(nh), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // beta and alpha rows side by side, as in the merged beta_alpha matmul
+        ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*nh, nt);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh);
+        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh);
+        ggml_set_param(ba); ggml_set_param(dt); ggml_set_param(a);
+
+        ggml_tensor * alpha = ggml_view_3d(ctx, ba, nh, nt, 1, ba->nb[1], ba->nb[1]*nt, ggml_row_size(ba->type, nh));
+        ggml_tensor * out = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_UNARY_OP_SIGMOID + GGML_OP_MUL + GGML_OP_ADD (qwen4exp shared expert gate)
 struct test_sigmoid_mul_add : public test_case {
     const std::array<int64_t, 2> ne;
@@ -13511,6 +13544,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_scale_silu({256, nt, 1, 1}, 0));
         test_cases.emplace_back(new test_sigmoid_mul_add({2048, nt}, true));
         test_cases.emplace_back(new test_sigmoid_mul_add({2048, nt}, false));
+        test_cases.emplace_back(new test_add_softplus_mul(32, nt));
     }
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());

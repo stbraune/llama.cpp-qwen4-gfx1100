@@ -809,6 +809,35 @@ void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor *
             g->nb[1] / sizeof(float), x->nb[1] / sizeof(float), a->nb[1] / sizeof(float), add->nb[1] / sizeof(float));
 }
 
+/* fused add + softplus + mul: dst = softplus(x + b) * a, b and a are one row broadcast over the rows of x (GDN gate) */
+
+static __global__ void add_softplus_mul_f32(const float * x, const float * b, const float * a, float * dst,
+        const int64_t k, const int64_t nc, const int64_t sx, const int64_t sd) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t r = i / nc;
+    const int64_t c = i - r*nc;
+    const float v = x[r*sx + c] + b[c];
+    dst[r*sd + c] = op_softplus(v) * a[c];
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * sp, ggml_tensor * mul) {
+    const bool x_first = ggml_are_same_shape(add->src[0], add);
+    const ggml_tensor * x = x_first ? add->src[0] : add->src[1];
+    const ggml_tensor * b = x_first ? add->src[1] : add->src[0];
+    const ggml_tensor * a = mul->src[0] == sp ? mul->src[1] : mul->src[0];
+
+    const int64_t nc = x->ne[0];
+    const int64_t k  = ggml_nelements(mul);
+
+    const int block = 256;
+    const int64_t grid = (k + block - 1) / block;
+    add_softplus_mul_f32<<<grid, block, 0, ctx.stream()>>>((const float *) x->data, (const float *) b->data,
+            (const float *) a->data, (float *) mul->data, k, nc, x->nb[1] / sizeof(float), mul->nb[1] / sizeof(float));
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
