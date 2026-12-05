@@ -1051,8 +1051,14 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+#define GGML_CUDA_SPARSE_COMPACT_CHUNK 4096
+
+// chunks of the multi-block compaction (GGML_CUDA_SPARSE_COMPACT=multi), 0 if it is off
+int ggml_cuda_flash_attn_ext_compact_chunks(const ggml_tensor * mask);
+
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        int32_t * chunk_counts = nullptr);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1475,8 +1481,10 @@ void launch_fattn(
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        const int n_chunks = ggml_cuda_flash_attn_ext_compact_chunks(mask);
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + size_t(n_chunks)*n_lists);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
+                n_chunks > 0 ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr);
         // the kernel reads only the listed K/V rows: convert just those
         convert_kv(KV_max.ptr, int64_t(n_kv_max)*n_lists);
     }
