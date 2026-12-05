@@ -393,6 +393,14 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+
+    // LLAMA_MOE_CACHE_PINNED: pinned readback buffer for the selected experts
+    ggml_backend_buffer_type_t pinned_buft = nullptr;
+    ggml_backend_buffer_ptr    ids_pinned;
+
+    // LLAMA_MOE_CACHE_PROF=N: host time per lookup (wait for the ids, plan, uploads), printed every N lookups
+    int     prof_every = 0;
+    int64_t prof_n = 0, prof_wait_us = 0, prof_plan_us = 0, prof_up_us = 0, prof_bytes = 0;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -413,6 +421,9 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        if (const char * e = getenv("LLAMA_MOE_CACHE_PROF"); e != nullptr) {
+            prof_every = std::max(0, atoi(e));
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -588,6 +599,15 @@ struct llama_moe_cache::impl {
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        // opt-in, LLAMA_MOE_CACHE_PINNED=1: slot maps, CPU maps and the id readback in pinned memory of the first device,
+        // so that the copies at each lookup are plain DMA without a staging copy
+        if (const char * e = getenv("LLAMA_MOE_CACHE_PINNED"); e != nullptr && atoi(e) != 0 && !devices.empty()) {
+            if (ggml_backend_buffer_type_t b = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend))) {
+                buft_host = b;
+                pinned_buft = b;
+                LLAMA_LOG_INFO("%s: MoE cache maps in %s\n", __func__, ggml_backend_buft_name(b));
+            }
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -902,9 +922,21 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        const int64_t t0 = prof_every > 0 ? ggml_time_us() : 0;
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
-        ggml_backend_synchronize(backend);
+        if (pinned_buft != nullptr) {
+            if (!ids_pinned || ggml_backend_buffer_get_size(ids_pinned.get()) < ggml_nbytes(sel)) {
+                ids_pinned.reset(ggml_backend_buft_alloc_buffer(pinned_buft, std::max<size_t>(ggml_nbytes(sel), 64*1024)));
+            }
+            int32_t * staging = (int32_t *) ggml_backend_buffer_get_base(ids_pinned.get());
+            ggml_backend_tensor_get_async(backend, sel, staging, 0, ggml_nbytes(sel));
+            ggml_backend_synchronize(backend);
+            memcpy(ids.data(), staging, ggml_nbytes(sel));
+        } else {
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+            ggml_backend_synchronize(backend);
+        }
+        const int64_t t1 = prof_every > 0 ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -932,6 +964,8 @@ struct llama_moe_cache::impl {
                 l.cpu_experts.push_back(f.expert);
             }
         }
+
+        const int64_t t2 = prof_every > 0 ? ggml_time_us() : 0;
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -966,6 +1000,20 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        if (prof_every > 0) {
+            const int64_t t3 = ggml_time_us();
+            prof_wait_us += t1 - t0;
+            prof_plan_us += t2 - t1;
+            prof_up_us   += t3 - t2;
+            prof_bytes   += bytes;
+            if (++prof_n % prof_every == 0) {
+                LLAMA_LOG_INFO("moe-cache-prof: %lld lookups, per lookup: wait %.1f us, plan %.1f us, upload+set %.1f us, %.1f KiB uploaded\n",
+                        (long long) prof_every, (double) prof_wait_us/prof_every, (double) prof_plan_us/prof_every,
+                        (double) prof_up_us/prof_every, prof_bytes/1024.0/prof_every);
+                prof_wait_us = prof_plan_us = prof_up_us = prof_bytes = 0;
+            }
+        }
 
         return true;
     }

@@ -432,6 +432,19 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       id, prop.name, prop.gcnArchName, info.devices[id].cc & 0xffff,
                       device_vmm ? "yes" : "no", prop.warpSize,
                       device_vram_mib);
+
+        // opt-in, GGML_HIP_SCHEDULE=spin|yield|blocking: how the host waits in stream/event synchronize.
+        // Hybrid MoE setups synchronize once per CPU layer, so the wake-up latency adds up per token.
+        if (const char * sched = getenv("GGML_HIP_SCHEDULE"); sched != nullptr && *sched != '\0') {
+            unsigned int flags = hipDeviceScheduleAuto;
+            if      (strcmp(sched, "spin")     == 0) { flags = hipDeviceScheduleSpin; }
+            else if (strcmp(sched, "yield")    == 0) { flags = hipDeviceScheduleYield; }
+            else if (strcmp(sched, "blocking") == 0) { flags = hipDeviceScheduleBlockingSync; }
+            CUDA_CHECK(hipSetDevice(physical_id));
+            const hipError_t err = hipSetDeviceFlags(flags);
+            GGML_LOG_INFO("  Device %d: GGML_HIP_SCHEDULE=%s -> %s\n", id, sched, err == hipSuccess ? "set" : hipGetErrorString(err));
+            (void) hipGetLastError();
+        }
 #elif defined(GGML_USE_MUSA)
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = GGML_CUDA_CC_OFFSET_MTHREADS + prop.major * 0x100;
