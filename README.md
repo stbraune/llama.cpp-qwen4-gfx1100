@@ -88,6 +88,22 @@ evict buffers ("Not enough memory for command submission") and prefill fell to ~
 
 ## Results
 
+### Same command line, mainline vs this fork
+
+Both built with the flags above, same command line, environment and 7.35 GB expert cache (same VRAM use), runs
+interleaved mainline / fork / mainline. Mainline is `ggml-org/master` `7258196bf` (2026-12-06), the fork is `e125d2b09`.
+
+| | Decode 100k / 150k / 200k | Prefill 100k cold / +50k / +55k | Follow-up turn (median TTFT) |
+|---|---|---|---|
+| mainline (2 runs) | 48.6–49.3 / 42.1–43.9 / 35.7–38.5 tok/s | 643 / 555 / 456 tok/s | 1.36–1.45 s |
+| **this fork** | **67.8 / 64.3 / 62.8 tok/s** | **807 / 978 / 926 tok/s** | **1.00 s** |
+| fork vs mainline | +38 % / +49 % / +70 % | +25 % / +76 % / +103 % | −30 % |
+
+Draft acceptance is the same (~60–63 %); the difference comes from the kernels (sparse FA on RDNA, row-wise K/V
+conversion, fusions, top-k).
+
+### History
+
 Agent-style benchmark: one conversation grows 100k → 150k → 200k tokens of code; at each depth a code-generation,
 an edit, a tool-call and an English turn (400 tokens each). Decode is the mean of those turns (MTP + n-gram drafts,
 temperature 1.0), prefill is the cold 100k prompt and the +50k steps. Run-to-run spread is about ±5 %.
