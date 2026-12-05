@@ -4949,6 +4949,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// host flags a stream can wait on (HIP only): the hybrid MoE cache queues the split after a lookup and plans it
+// on the host while the GPU waits on the flag instead of on the launch
+static uint32_t * ggml_backend_cuda_host_flag_new(void) {
+#if defined(GGML_USE_HIP)
+    void * p = nullptr;
+    if (hipHostMalloc(&p, 64, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        (void) hipGetLastError();
+        return nullptr;
+    }
+    memset(p, 0, 64);
+    return (uint32_t *) p;
+#else
+    return nullptr;
+#endif
+}
+
+static void ggml_backend_cuda_host_flag_free(uint32_t * flag) {
+#if defined(GGML_USE_HIP)
+    if (flag != nullptr) {
+        (void) hipHostFree(flag);
+    }
+#else
+    GGML_UNUSED(flag);
+#endif
+}
+
+// the stream waits until *flag >= value, set by the host
+static bool ggml_backend_cuda_stream_wait_flag(ggml_backend_t backend, uint32_t * flag, uint32_t value) {
+#if defined(GGML_USE_HIP)
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    void * dptr = nullptr;
+    if (hipHostGetDevicePointer(&dptr, flag, 0) != hipSuccess ||
+        hipStreamWaitValue32(ctx->stream(), dptr, value, hipStreamWaitValueGte, 0xFFFFFFFFu) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(backend, flag, value);
+    return false;
+#endif
+}
+
+// copy host data into a device tensor on a side stream and wait for it, while the main stream may wait on a flag
+static void ggml_backend_cuda_set_tensor_side(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    static cudaStream_t side[GGML_CUDA_MAX_DEVICES] = {};
+    if (side[ctx->device] == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&side[ctx->device], cudaStreamNonBlocking));
+    }
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, side[ctx->device]));
+    CUDA_CHECK(cudaStreamSynchronize(side[ctx->device]));
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4973,6 +5029,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_host_flag_new") == 0) {
+        return (void *)ggml_backend_cuda_host_flag_new;
+    }
+    if (strcmp(name, "ggml_backend_host_flag_free") == 0) {
+        return (void *)ggml_backend_cuda_host_flag_free;
+    }
+    if (strcmp(name, "ggml_backend_stream_wait_flag") == 0) {
+        return (void *)ggml_backend_cuda_stream_wait_flag;
+    }
+    if (strcmp(name, "ggml_backend_set_tensor_side") == 0) {
+        return (void *)ggml_backend_cuda_set_tensor_side;
     }
     return nullptr;
 }

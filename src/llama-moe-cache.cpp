@@ -797,6 +797,11 @@ struct llama_moe_cache::impl {
         if (trace != nullptr) {
             fclose(trace);
         }
+        if (flag != nullptr) {
+            // release a stream that still waits on a deferred lookup; the flag stays allocated, the backends may
+            // be freed before this cache and a stream could still read it
+            __atomic_store_n(flag, UINT32_MAX, __ATOMIC_RELEASE);
+        }
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
@@ -924,10 +929,29 @@ struct llama_moe_cache::impl {
 
         const int64_t t0 = prof_every > 0 ? ggml_time_us() : 0;
         ids.resize(ggml_nelements(sel));
-        if (pinned_buft != nullptr) {
-            if (!ids_pinned || ggml_backend_buffer_get_size(ids_pinned.get()) < ggml_nbytes(sel)) {
-                ids_pinned.reset(ggml_backend_buft_alloc_buffer(pinned_buft, std::max<size_t>(ggml_nbytes(sel), 64*1024)));
+
+        // LLAMA_MOE_CACHE_DEFER: queue the readback of the ids, let the stream wait on a host flag and queue the copy of
+        // the slot map behind it, so that the scheduler queues this split right away; queued() plans it and sets the flag.
+        // Only when the plan cannot upload: with the cache full and all misses on the CPU. An upload would need another
+        // queue, and with GPU_MAX_HW_QUEUES=2 that queue can sit behind the waiting stream.
+        const bool no_uploads = has_cpu && g.lru.n_filled == g.lru.n_slots && cpu_share_q == (1u << 16);
+        if (no_uploads && defer_ready(backend) && pending.size() < defer_slots && ggml_nbytes(sel) <= defer_slot_bytes) {
+            int32_t * staging = (int32_t *) ((uint8_t *) ggml_backend_buffer_get_base(ids_pinned.get()) + pending.size()*defer_slot_bytes);
+            ggml_backend_event_t ev = defer_events[pending.size()];
+            ggml_backend_tensor_get_async(backend, sel, staging, 0, ggml_nbytes(sel));
+            ggml_backend_event_record(ev, backend);
+            const uint32_t seq = ++flag_seq;
+            if (!fn_wait_flag(backend, flag, seq)) {
+                GGML_ABORT("llama_moe_cache: the stream cannot wait on the host flag");
             }
+            // pinned source: the copy reads the slot map when the stream runs it, after queued() has changed it
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+            pending.push_back({ il, has_cpu, n_tokens, n_used, (size_t) ggml_nelements(sel), staging, ev, seq, t0 });
+            return true;
+        }
+
+        if (pinned_buft != nullptr) {
+            ensure_ids_pinned(ggml_nbytes(sel));
             int32_t * staging = (int32_t *) ggml_backend_buffer_get_base(ids_pinned.get());
             ggml_backend_tensor_get_async(backend, sel, staging, 0, ggml_nbytes(sel));
             ggml_backend_synchronize(backend);
@@ -937,6 +961,91 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(backend);
         }
         const int64_t t1 = prof_every > 0 ? ggml_time_us() : 0;
+
+        plan_and_upload(backend, il, has_cpu, n_tokens, n_used, false, t0, t1);
+
+        // the next copy synchronizes the backend before it changes the slot map again
+        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        return true;
+    }
+
+    // LLAMA_MOE_CACHE_DEFER state
+    struct pending_lookup {
+        int32_t il;
+        bool    has_cpu;
+        int64_t n_tokens;
+        int32_t n_used;
+        size_t  n_ids;
+        const int32_t * staging;
+        ggml_backend_event_t ev;
+        uint32_t seq;
+        int64_t  t0;
+    };
+    static constexpr size_t defer_slots      = 8;
+    static constexpr size_t defer_slot_bytes = 64*1024;
+    int defer_state = 0; // 0 unknown, 1 on, -1 off
+    std::vector<pending_lookup> pending;
+    std::vector<ggml_backend_event_t> defer_events;
+    uint32_t * flag = nullptr;
+    uint32_t   flag_seq = 0;
+    uint32_t * (*fn_flag_new)(void) = nullptr;
+    void (*fn_flag_free)(uint32_t *) = nullptr;
+    bool (*fn_wait_flag)(ggml_backend_t, uint32_t *, uint32_t) = nullptr;
+    void (*fn_set_side)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t) = nullptr;
+
+    void ensure_ids_pinned(size_t size) {
+        if (!ids_pinned || ggml_backend_buffer_get_size(ids_pinned.get()) < size) {
+            ids_pinned.reset(ggml_backend_buft_alloc_buffer(pinned_buft, std::max<size_t>(size, 64*1024)));
+        }
+    }
+
+    bool defer_ready(ggml_backend_t backend) {
+        if (defer_state == 0) {
+            defer_state = -1;
+            const char * e = getenv("LLAMA_MOE_CACHE_DEFER");
+            if (e != nullptr && atoi(e) != 0) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+                fn_flag_new  = (decltype(fn_flag_new))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_flag_new");
+                fn_flag_free = (decltype(fn_flag_free)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_flag_free");
+                fn_wait_flag = (decltype(fn_wait_flag)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_stream_wait_flag");
+                fn_set_side  = (decltype(fn_set_side))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensor_side");
+                if (pinned_buft == nullptr || !fn_flag_new || !fn_flag_free || !fn_wait_flag ||
+                    devices.size() != 1 || (flag = fn_flag_new()) == nullptr) {
+                    LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_DEFER needs LLAMA_MOE_CACHE_PINNED=1 and one HIP device, ignored\n");
+                } else {
+                    ensure_ids_pinned(defer_slots*defer_slot_bytes);
+                    for (size_t i = 0; i < defer_slots; ++i) {
+                        defer_events.push_back(ggml_backend_event_new(ggml_backend_get_device(backend)));
+                    }
+                    defer_state = 1;
+                    LLAMA_LOG_INFO("llama_moe_cache: deferred lookups on (the stream waits on a host flag)\n");
+                }
+            }
+        }
+        return defer_state == 1;
+    }
+
+    // after the scheduler has queued a split: plan the deferred lookups and release the stream
+    void queued(ggml_backend_t backend) {
+        if (pending.empty()) {
+            return;
+        }
+        for (const pending_lookup & p : pending) {
+            ggml_backend_event_synchronize(p.ev);
+            ids.resize(p.n_ids);
+            memcpy(ids.data(), p.staging, p.n_ids*sizeof(int32_t));
+            const int64_t t1 = prof_every > 0 ? ggml_time_us() : 0;
+            plan_and_upload(backend, p.il, p.has_cpu, p.n_tokens, p.n_used, true, p.t0, t1);
+            __atomic_store_n(flag, p.seq, __ATOMIC_RELEASE);
+        }
+        pending.clear();
+    }
+
+    void plan_and_upload(ggml_backend_t backend, int32_t il, bool has_cpu, int64_t n_tokens, int32_t n_used, bool side,
+            int64_t t0, int64_t t1) {
+        layer & l = layers[il];
+        group & g = groups[l.ig];
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -967,6 +1076,12 @@ struct llama_moe_cache::impl {
 
         const int64_t t2 = prof_every > 0 ? ggml_time_us() : 0;
 
+        // deferred lookups are only made when nothing is uploaded (see copy())
+        GGML_ASSERT(!side || fills.empty());
+        auto upload = [&](ggml_tensor * t, const void * data, size_t offset, size_t size) {
+            ggml_backend_tensor_set_async(backend, t, data, offset, size);
+        };
+
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -978,13 +1093,13 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                upload(bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
                         const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                        upload(scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
                         bytes += n*scale_size;
                     }
                 }
@@ -997,9 +1112,6 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
-
-        // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
         if (prof_every > 0) {
             const int64_t t3 = ggml_time_us();
@@ -1014,8 +1126,6 @@ struct llama_moe_cache::impl {
                 prof_wait_us = prof_plan_us = prof_up_us = prof_bytes = 0;
             }
         }
-
-        return true;
     }
 
     void log_stats() const {
@@ -1125,6 +1235,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
 ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
     return pimpl->get_scales(w, kind);
+}
+
+void llama_moe_cache::queued(ggml_backend_t backend) {
+    pimpl->queued(backend);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
