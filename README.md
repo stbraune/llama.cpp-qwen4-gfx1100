@@ -45,6 +45,31 @@ Opt-in switches (environment):
 | `LLAMA_MOE_CACHE_PROF=N` | host time per MoE cache lookup (wait / plan / upload), needs `-lv 4` | diagnostics |
 | `GGML_CUDA_OP_PROF=N`, `GGML_SCHED_PROF=N` | per-op kernel time and per-split host time (`-lv 4`, graphs off for the op profile) | diagnostics |
 
+## Build
+
+Tested with ROCm 7.2.4 (AMD clang 22), CMake 3.31, Debian 13, gfx1100. The FA quant list must contain `q8_0-q4_0`
+for `-ctk q8_0 -ctv q4_0`; without it that K/V pair has no GPU flash-attention kernel.
+
+```bash
+git clone -b gfx1100-qwen4 https://github.com/stbraune/llama.cpp-qwen4-gfx1100.git
+cd llama.cpp-qwen4-gfx1100
+cmake -S . -B build-rocm \
+  -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DGPU_TARGETS=gfx1100 \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON -DLLAMA_CURL=OFF \
+  "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3"
+cmake --build build-rocm --target llama-server -j "$(nproc)"
+```
+
+Model files (only the first file of the quant is needed, the engram table comes separately):
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*00001-of-00002.gguf" \
+  "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file" "mmproj-BF16.gguf" --local-dir Qwen4-35B-A3B-GGUF
+```
+
+The server runs with these HIP settings in the environment (the same as for the measurements):
+`ROCR_VISIBLE_DEVICES=0 GPU_MAX_HW_QUEUES=2 DEBUG_HIP_FORCE_ASYNC_QUEUE=1 DEBUG_HIP_FORCE_GRAPH_QUEUES=1`.
+
 ## Command line (production)
 
 ```bash
