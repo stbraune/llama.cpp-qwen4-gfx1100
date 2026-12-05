@@ -32,6 +32,8 @@ Kernels (always on):
   the indexer top-k (k=512 of n_kv/4 pools) went from 55–77 µs to 12–51 µs.
 - `41f4406ac`, `f017d5d1e`: mmvq tuning for RDNA3 (four rows per block at ncols > 1, small-K path at one column).
 - `9f874bebf`: the server prompt cache keeps the entry the next request will load when it saves a slot.
+- Picked from later mainline: #33702 (MTP eh_proj as one matmul) and #33778 (MTP hidden norm over the full
+  hc*n_embd width); here +1 point draft acceptance and ~+2 % decode.
 
 Opt-in switches (environment):
 | Variable | Effect | Result here |
