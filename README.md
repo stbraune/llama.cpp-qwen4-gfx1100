@@ -75,6 +75,11 @@ temperature 1.0), prefill is the cold 100k prompt and the +50k steps. Run-to-run
 `-ub 2048` gives ~1,120–1,170 t/s prefill but costs 10–15 % decode (smaller expert cache); for an agent workload with
 twice as much decode time as prefill time, `-ub 1024` came out ahead.
 
+A better quant is not worth it on this box: UD-Q4_K_XL (24.7 GB first file, same Q5_1 engram) measured 54–56 tok/s
+decode and ~710–780 tok/s prefill in the same benchmark, about 12 % / 11–19 % slower than UD-IQ4_XS, because more expert
+bytes cross PCIe 3.0 and fewer experts fit the cache. Unsloth reports 30 % lower KLD for it but no difference in task
+benchmarks. UD-Q5_K_XL would push the host experts to ~18 GB, too much for 32 GB RAM next to the rest.
+
 What did not help: a smaller draft vocabulary for the MTP head, a bigger expert cache beyond ~7 GB at the cost of
 `-ub`, and hiding the per-layer MoE sync (26 splits per token, ~27 µs host time per lookup) — the hybrid design needs
 the router ids on the host for the CPU experts, and the remaining gap is ~1–2 %.
