@@ -1,3 +1,86 @@
+# Qwen4-35B-A3B on a single RX 7900 XT (gfx1100) — fork notes
+
+This branch (`gfx1100-qwen4`) is mainline llama.cpp (`c59af87cb`, with Qwen4 support from #33626) plus a set of
+RDNA3/HIP changes for running **Qwen4-35B-A3B** with **262k context** on a 20 GB card in a 32 GB RAM desktop.
+Everything here was measured on one machine only; the opt-in switches default to off and to mainline behaviour.
+
+> The analysis, kernel work, measurements and this write-up were done by **Claude Opus 5.5 (xhigh effort)** in Claude Code,
+> directed and reviewed by the repo owner.
+
+## Machine
+
+| | |
+|---|---|
+| GPU | Radeon RX 7900 XT, 20 GB, gfx1100, ROCm 7.2.4, **PCIe 3.0 x16** (B450 board) |
+| CPU / RAM | Ryzen 5 3600 (6 cores), 32 GB DDR4-3200 |
+| Model | `unsloth/Qwen4-35B-A3B-GGUF` UD-IQ4_XS (20.5 GB) + engram table Q5_1 (15.4 GB, `--ple`), mmproj on the CPU |
+| Workload | coding agents (Pi via Paseo), one slot, contexts mostly 100k–200k |
+
+The model does not fit: ~6 GB of weights stay on the GPU, the routed experts of 32 of 40 layers live in host RAM, and
+the mainline MoE cache keeps the hot experts of those layers in a 7.35 GB VRAM cache (91 % hit rate in decode).
+
+## Changes on this branch
+
+Kernels (always on):
+- `baa236f96`, `aa4b9ec2b`: sparse tile flash attention for top-k masks on RDNA (mainline only enabled it for GCN);
+  the WMMA kernel otherwise attends over the whole context.
+- `b85fff8c7`: sparse FA converts only the selected K/V rows to f16 instead of the whole quantized cache per call
+  (new `dequantize_rows_f16`). This was the biggest single decode win at depth.
+- `0546b56c6`, `9ec786bb9`: fusions for the qwen4exp graph — hyper-connection scale/sigmoid chains,
+  SCALE→SILU, SIGMOID→MUL→ADD (shared expert gate), ADD→SOFTPLUS→MUL (Gated DeltaNet gate).
+- `cacd6171d`, `991145468`: top-k for few rows in one launch (radix passes, warp-scan bin pick, private histograms);
+  the indexer top-k (k=512 of n_kv/4 pools) went from 55–77 µs to 12–51 µs.
+- `41f4406ac`, `f017d5d1e`: mmvq tuning for RDNA3 (four rows per block at ncols > 1, small-K path at one column).
+- `9f874bebf`: the server prompt cache keeps the entry the next request will load when it saves a slot.
+
+Opt-in switches (environment):
+| Variable | Effect | Result here |
+|---|---|---|
+| `GGML_CUDA_SPARSE_COMPACT=multi` | multi-block mask→index compaction for sparse FA | neutral, on |
+| `GGML_HIP_SCHEDULE=spin\|yield\|blocking` | host wait mode for stream/event sync | neutral, `spin` on |
+| `LLAMA_MOE_CACHE_PINNED=1` | MoE cache slot maps and id readback in pinned memory | neutral, on |
+| `LLAMA_MOE_CACHE_DEFER=1` | queue the split after a MoE cache lookup behind a host flag (`hipStreamWaitValue32`) and plan it after it is queued | ≤ 1–2 %, off |
+| `LLAMA_MOE_CACHE_PROF=N` | host time per MoE cache lookup (wait / plan / upload), needs `-lv 4` | diagnostics |
+| `GGML_CUDA_OP_PROF=N`, `GGML_SCHED_PROF=N` | per-op kernel time and per-split host time (`-lv 4`, graphs off for the op profile) | diagnostics |
+
+## Command line (production)
+
+```bash
+GGML_CUDA_SPARSE_COMPACT=multi GGML_HIP_SCHEDULE=spin LLAMA_MOE_CACHE_PINNED=1 \
+llama-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ple Qwen4-35B-A3B-engram-Q5_1.gguf_file \
+  -c 262144 -np 1 -fa on -fit off -ngl 99 -ctk q8_0 -ctv q4_0 -ctkd q8_0 -ctvd q8_0 \
+  --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
+  --n-cpu-moe 32 --moe-cache-mib 7350 --moe-cache-cpu-share 1 -b 2048 -ub 1024 \
+  --mmproj mmproj-BF16.gguf --no-mmproj-offload \
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-n-ubatch 64 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja
+```
+
+Leave ~1 GB of VRAM free if the card also drives the desktop: with the VRAM full, unlocking the session made amdgpu
+evict buffers ("Not enough memory for command submission") and prefill fell to ~110 t/s until a restart.
+
+## Results
+
+Agent-style benchmark: one conversation grows 100k → 150k → 200k tokens of code; at each depth a code-generation,
+an edit, a tool-call and an English turn (400 tokens each). Decode is the mean of those turns (MTP + n-gram drafts,
+temperature 1.0), prefill is the cold 100k prompt and the +50k steps. Run-to-run spread is about ±5 %.
+
+| | Decode 100k / 150k / 200k | Decode ~260k | Prefill 100k cold / +50k step | Follow-up turn |
+|---|---|---|---|---|
+| Qwen3.8-27B dense (previous setup, KV streaming fork) | 63–70 at 152k | 11.5–12.4 t/s | ~510–890 t/s | 2.3–4.5 s |
+| Qwen4, mainline as is (13 MoE layers on the CPU) | 31–33 at 152k | 23–25 | ~450–800 | — |
+| Qwen4, this branch, first day (sparse FA on RDNA, MoE cache) | 44–50 at 152k | 35–39 | ~470–790 | 0.8–1.1 s |
+| **Qwen4, this branch now** | **66–68 / 61–66 / 57–64** | **56–60** | **~810 / ~950–990** | **0.7–1.0 s** |
+
+`-ub 2048` gives ~1,120–1,170 t/s prefill but costs 10–15 % decode (smaller expert cache); for an agent workload with
+twice as much decode time as prefill time, `-ub 1024` came out ahead.
+
+What did not help: a smaller draft vocabulary for the MTP head, a bigger expert cache beyond ~7 GB at the cost of
+`-ub`, and hiding the per-layer MoE sync (26 splits per token, ~27 µs host time per lookup) — the hybrid design needs
+the router ids on the host for the CPU experts, and the remaining gap is ~1–2 %.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
