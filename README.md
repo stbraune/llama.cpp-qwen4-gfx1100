@@ -77,11 +77,16 @@ GGML_CUDA_SPARSE_COMPACT=multi GGML_HIP_SCHEDULE=spin LLAMA_MOE_CACHE_PINNED=1 \
 llama-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ple Qwen4-35B-A3B-engram-Q5_1.gguf_file \
   -c 262144 -np 1 -fa on -fit off -ngl 99 -ctk q8_0 -ctv q4_0 -ctkd q8_0 -ctvd q8_0 \
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
-  --n-cpu-moe 32 --moe-cache-mib 7350 --moe-cache-cpu-share 1 -b 2048 -ub 1024 \
+  --n-cpu-moe 32 --moe-cache-mib 7350 --moe-cache-cpu-share 0.98 -b 2048 -ub 1024 \
   --mmproj mmproj-BF16.gguf --no-mmproj-offload \
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-n-ubatch 64 \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja
 ```
+
+`--moe-cache-cpu-share 0.98` uploads 2 % of the misses into the cache. With `1` the cache content freezes once it
+is full (all later misses go to the CPU), so it keeps the experts of the first minutes after a restart. The benchmarks
+below used `1`; in a single growing conversation `0.95` measured the same. The server logs the hit rate of every task
+(`moe cache hit rate = ...`) at the default log level.
 
 Leave ~1 GB of VRAM free if the card also drives the desktop: with the VRAM full, unlocking the session made amdgpu
 evict buffers ("Not enough memory for command submission") and prefill fell to ~110 t/s until a restart.
