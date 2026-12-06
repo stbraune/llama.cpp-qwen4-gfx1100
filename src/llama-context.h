@@ -275,6 +275,8 @@ private:
     //
 
 public:
+    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+
     uint32_t graph_max_nodes() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)

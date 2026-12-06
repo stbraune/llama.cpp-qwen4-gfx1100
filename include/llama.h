@@ -1727,6 +1727,15 @@ extern "C" {
     };
 
     LLAMA_API struct llama_perf_context_data llama_perf_context      (const struct llama_context * ctx);
+
+    // MoE cache counters for ubatches of at most 8 tokens (decode and draft verification), since the context was created
+    struct llama_moe_cache_stats {
+        uint64_t hits;
+        uint64_t misses;
+        uint64_t misses_cpu;      // misses computed on the CPU
+        uint64_t bytes_uploaded;  // experts uploaded into the cache
+    };
+    LLAMA_API struct llama_moe_cache_stats llama_moe_cache_get_stats(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
 

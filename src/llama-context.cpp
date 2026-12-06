@@ -5147,6 +5147,14 @@ int32_t llama_decode(
 // perf
 //
 
+llama_moe_cache_stats llama_moe_cache_get_stats(const llama_context * ctx) {
+    llama_moe_cache_stats st = {};
+    if (ctx != nullptr && ctx->get_moe_cache() != nullptr) {
+        ctx->get_moe_cache()->get_stats(st.hits, st.misses, st.misses_cpu, st.bytes_uploaded);
+    }
+    return st;
+}
+
 llama_perf_context_data llama_perf_context(const llama_context * ctx) {
     llama_perf_context_data data = {};
 

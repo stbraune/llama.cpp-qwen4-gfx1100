@@ -68,6 +68,9 @@ public:
     // the scheduler has queued a split: finish the lookups deferred by copy() (LLAMA_MOE_CACHE_DEFER)
     void queued(ggml_backend_t backend);
 
+    // counters of the ubatches of at most 8 tokens
+    void get_stats(uint64_t & hits, uint64_t & misses, uint64_t & cpu, uint64_t & bytes) const;
+
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);

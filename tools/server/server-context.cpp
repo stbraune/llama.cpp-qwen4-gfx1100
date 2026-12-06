@@ -274,6 +274,9 @@ struct server_slot {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
+    // MoE cache counters when the task started, print_timings() logs the difference
+    llama_moe_cache_stats moe_stats_start = {};
+
     common_memory mem;
 
     // multimodal
@@ -834,6 +837,20 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        }
+
+        // MoE cache hits of this task (decode and draft verification)
+        {
+            const llama_moe_cache_stats mc = llama_moe_cache_get_stats(ctx_tgt);
+            const uint64_t hits   = mc.hits - moe_stats_start.hits;
+            const uint64_t misses = mc.misses - moe_stats_start.misses;
+            if (hits + misses > 0) {
+                SLT_INF(*this,
+                        "moe cache hit rate = %0.5f (%6llu hits / %6llu lookups), %llu misses on the CPU, %.1f MiB uploaded\n",
+                        (double) hits / (double) (hits + misses), (unsigned long long) hits, (unsigned long long) (hits + misses),
+                        (unsigned long long) (mc.misses_cpu - moe_stats_start.misses_cpu),
+                        (mc.bytes_uploaded - moe_stats_start.bytes_uploaded)/1024.0/1024.0);
+            }
         }
 
         common_speculative_print_stats(spec);
@@ -2138,6 +2155,7 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
+        slot.moe_stats_start = llama_moe_cache_get_stats(slot.ctx_tgt);
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
     }

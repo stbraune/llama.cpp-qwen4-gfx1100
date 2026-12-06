@@ -1128,6 +1128,13 @@ struct llama_moe_cache::impl {
         }
     }
 
+    void get_stats(uint64_t & hits, uint64_t & misses, uint64_t & cpu, uint64_t & bytes) const {
+        hits   = stats_small.hits;
+        misses = stats_small.misses;
+        cpu    = stats_small.cpu;
+        bytes  = stats_small.bytes;
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -1235,6 +1242,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
 ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
     return pimpl->get_scales(w, kind);
+}
+
+void llama_moe_cache::get_stats(uint64_t & hits, uint64_t & misses, uint64_t & cpu, uint64_t & bytes) const {
+    pimpl->get_stats(hits, misses, cpu, bytes);
 }
 
 void llama_moe_cache::queued(ggml_backend_t backend) {
